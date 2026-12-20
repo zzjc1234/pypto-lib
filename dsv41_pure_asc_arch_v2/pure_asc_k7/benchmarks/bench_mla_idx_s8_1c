@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+export TMPDIR="$root/tmp"
+binary="$root/track4-mla-idx/build/bench_mla_idx_s8_1c"
+case "${1:-}" in
+    --plan) exec "$binary" "$@" ;;
+    --run)
+        [[ $# -eq 3 || ( $# -eq 4 && $4 == --16k ) ]] || exit 2
+        output=$(realpath -m -- "$3")
+        [[ "$output" == "$root/"* ]] || { echo 'Output directory must be under the sprint root.' >&2; exit 2; }
+        exec timeout --signal=TERM --kill-after=2s 54s "$binary" --run "$2" "$output" "${@:4}"
+        ;;
+    *) printf '%s\n' 'Usage: bench_mla_idx_s8_1c --plan FIXTURES [--16k] | --run FIXTURES NEW_OUTPUT_DIR [--16k]' >&2; exit 2 ;;
+esac

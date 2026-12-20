@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+stage="$root/track3-moe-mla/moe_silicon_1c"
+build=${MOE_BENCH_BUILD:-build}
+export TMPDIR="$root/tmp"
+cann=${CANN_HOME_PATH:-/usr/local/Ascend/cann-9.3.0}
+export LD_LIBRARY_PATH="$cann/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+case "${1:-}" in
+    plan) exec "$stage/$build/bench_moe_tp8_s8_1c" plan "${2:?fixture}" ;;
+    run)
+        : "${TASK_DEVICE:?task-submit must assign exactly one device}"
+        exec timeout 50 "$stage/$build/bench_moe_tp8_s8_1c" "${2:?fixture}" "${3:?output}" "$TASK_DEVICE"
+        ;;
+    *) printf '%s\n' 'Usage: bench_moe_tp8_s8_1c plan FIXTURE | run FIXTURE OUTPUT' >&2; exit 2 ;;
+esac

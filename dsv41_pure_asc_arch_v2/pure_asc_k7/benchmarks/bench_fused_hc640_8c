@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -eo pipefail
+base="$(cd "$(dirname -- "$0")/.." && pwd)"
+track="$base/track2-comm-hc"
+export HW_NATIVE_SCRATCH_DIR="$base"
+export TMPDIR="$base/tmp" TMP="$base/tmp" TEMP="$base/tmp"
+export ASCEND_PROCESS_LOG_PATH="$track/device_logs"
+source /data/pyptouser/zhouzhaojiacheng/hw-native/env-main.sh
+set -u
+weights=/data/disk2/shared/DeepSeek-V4.1-Flash-1017-lowlat-tp8
+fixture="$track/build/hc640_1017_fixture.bin"
+bench="$track/build/bench_fused_hc640_8c"
+case "${1:---slot}" in
+    --prepare)
+        "$bench" --prepare "$weights" "$fixture.tmp"
+        mv -Tf "$fixture.tmp" "$fixture"
+        exit
+        ;;
+    --plan)
+        test -x "$bench"
+        test -s "$fixture"
+        readelf -d "$bench" | awk '/NEEDED|RUNPATH/'
+        python -B -c 'import csv, json, sqlite3'
+        exit
+        ;;
+    --smoke|--slot) ;;
+    *) echo "usage: $0 --prepare|--plan|--smoke|--slot" >&2; exit 2 ;;
+esac
+mode="${1:---slot}"
+: "${TASK_DEVICE:?requires a task-submit grant}"
+: "${OUT_DIR:?requires an artifact directory}"
+case "$OUT_DIR" in "$base"/*) ;; *) exit 2 ;; esac
+mkdir -p "$OUT_DIR" "$ASCEND_PROCESS_LOG_PATH"
+v4_gate=0
+if [[ "$mode" == --smoke && ( "${CAND_ID:-}" == track2_hc640_v4_1c || "$OUT_DIR" == "$track/hc640-v4-smoke-01" ) ]]; then
+    v4_gate=1
+    if python -B "$track/hc640_v4_gate.py" reuse "$OUT_DIR"; then exit 0; fi
+elif [[ "$mode" == --slot && "${CAND_ID:-}" == track2_hc640_8c_v4 ]]; then
+    python -B "$track/hc640_v4_gate.py" confirm "$OUT_DIR"
+fi
+export TASKQUEUE_INSIDE=1
+/data/disk2/shared/zhouzhaojiacheng/dsv41-scratch/wave6-rebase-prs/repos/simpler/.claude/skills/onboard-arch-precheck/check.sh a5
+cd "$OUT_DIR"
+limit=57s
+if [[ "$mode" == --smoke ]]; then limit=27s; fi
+started=$(date +%s%N)
+set +e
+timeout --signal=TERM --kill-after=1s "$limit" "$bench" "$mode" "$weights" "$fixture" "$OUT_DIR"
+status=$?
+set -e
+finished=$(date +%s%N)
+printf '{"exit_code":%d,"elapsed_ms":%d,"devices":"%s"}\n' "$status" "$(((finished - started) / 1000000))"     "$TASK_DEVICE" > "$OUT_DIR/bench_receipt.json"
+if (( status == 0 && v4_gate )); then
+    python -B "$track/hc640_v4_gate.py" publish "$OUT_DIR"
+fi
+exit "$status"
