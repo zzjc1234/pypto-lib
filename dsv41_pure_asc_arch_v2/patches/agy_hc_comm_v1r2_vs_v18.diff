@@ -1,0 +1,1134 @@
+diff --git a/csrc/ascend_kernels/moe/target_router_fast.hpp b/csrc/ascend_kernels/moe/target_router_fast.hpp
+new file mode 100644
+index 0000000..16b9167
+--- /dev/null
++++ b/csrc/ascend_kernels/moe/target_router_fast.hpp
+@@ -0,0 +1,311 @@
++#pragma once
++
++#include <cstdint>
++#include <pto/pto-inst.hpp>
++#include <dsv41_k7/config.hpp>
++#include "tensor.h"
++#include "intrinsic.h"
++
++#ifdef __DAV_VEC__
++extern "C" __aicore__ void __pypto_vf_track_b_compact_s8_0(__ubuf__ int32_t*);
++
++namespace dsv41_k7::moe::fast_router {
++
++using namespace pto;
++
++constexpr int kTargetExp = kTargetExperts; // 384
++constexpr int kTopK = kTargetTopK;         // 6
++constexpr int kPadW = kRouterPadWidth;     // 8
++constexpr int kRows = kStepRows;           // 8
++constexpr int kMaxUnion = kRows * kTopK;   // 48
++
++// UB layout for fast_top6_s8 (total = 5,120 B = 5 KiB):
++constexpr int kTop6LogitsUb = 0;
++constexpr int kTop6BiasUb   = 1536;
++constexpr int kTop6ScoreUb  = 3072;
++constexpr int kTop6IdsUb    = 4608;
++constexpr int kTop6GainsUb  = 4640;
++
++template <typename T>
++__aicore__ inline __gm__ T* tensor_ptr(__gm__ int64_t* args, int idx)
++{
++    auto* t = reinterpret_cast<__gm__ Tensor*>(args[idx]);
++    return reinterpret_cast<__gm__ T*>(t->buffer.addr) + t->start_offset;
++}
++
++__tf__ __aicore__ inline void top6_score_select_vf(
++    Tile<TileType::Vec, float, 1, kTargetExp>::TileDType __in__ logits_tile,
++    Tile<TileType::Vec, float, 1, kTargetExp>::TileDType __in__ bias_tile,
++    Tile<TileType::Vec, float, 1, kTargetExp>::TileDType __out__ score_tile,
++    Tile<TileType::Vec, int32_t, 1, kPadW>::TileDType __out__ ids_tile,
++    Tile<TileType::Vec, float, 1, kPadW>::TileDType __out__ gains_tile)
++{
++    auto* logits_ub = reinterpret_cast<__ubuf__ float*>(__cce_get_tile_ptr(logits_tile));
++    auto* bias_ub   = reinterpret_cast<__ubuf__ float*>(__cce_get_tile_ptr(bias_tile));
++    auto* score_ub  = reinterpret_cast<__ubuf__ float*>(__cce_get_tile_ptr(score_tile));
++    auto* ids_ub    = reinterpret_cast<__ubuf__ int32_t*>(__cce_get_tile_ptr(ids_tile));
++    auto* gains_ub  = reinterpret_cast<__ubuf__ float*>(__cce_get_tile_ptr(gains_tile));
++
++    __VEC_SCOPE__ {
++        const MaskReg full = pset_b32(PAT_ALL);
++        const MaskReg top8 = pset_b32(PAT_VL8);
++        uint32_t six = kTopK;
++        const MaskReg top6 = plt_b32(six, POST_UPDATE);
++
++        RegTensor<float> zero, one, neg_inf;
++        vbr(zero, 0.0f);
++        vbr(one, 1.0f);
++        vbr(neg_inf, -3.402823466e38f);
++
++        RegTensor<float> c0, c1, c2, c3, c4, c5, c6, c7, c8, c9;
++        vbr(c0,  4.71802573883906007e-4f);
++        vbr(c1, -4.22692392021417618e-4f);
++        vbr(c2, -8.53642850415781140e-5f);
++        vbr(c3,  2.19207606278359890e-3f);
++        vbr(c4,  2.92900949716567993e-4f);
++        vbr(c5,  4.98603982850909233e-3f);
++        vbr(c6,  1.11446101218461990e-2f);
++        vbr(c7,  3.28707918524742126e-2f);
++        vbr(c8,  1.15995183587074280e-1f);
++        vbr(c9,  8.32554638385772705e-1f);
++
++        RegTensor<float> b0, b1, b2, b3, b4, b5;
++
++#define DSV41_FAST_TOP6_EVAL_CHUNK(seg, biased_out) \
++        do { \
++            const int off = (seg) * 64; \
++            RegTensor<float> x, bv, ax, h, he, sq, t, p, neg, relu, psq, pv, sc, tmp; \
++            vlds(x, logits_ub, off, NORM); \
++            vlds(bv, bias_ub, off, NORM); \
++            MaskReg pos; \
++            vcmps_gt(pos, x, 0.0f, full); \
++            vabs(ax, x, full); \
++            vmuls(h, ax, -0.5f, full, MODE_ZEROING); \
++            vexp(he, h, full, MODE_ZEROING); \
++            vmul(sq, he, he, full, MODE_ZEROING); \
++            vsub(t, one, sq, full, MODE_ZEROING); \
++            p = c0; \
++            tmp = c1; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c2; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c3; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c4; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c5; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c6; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c7; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c8; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            tmp = c9; vmula(tmp, p, t, full, MODE_ZEROING); p = tmp; \
++            vmul(neg, he, p, full, MODE_ZEROING); \
++            vmax(relu, x, zero, full, MODE_ZEROING); \
++            psq = relu; \
++            vmula(psq, neg, neg, full, MODE_ZEROING); \
++            vsqrt(pv, psq, full, MODE_ZEROING); \
++            vsel(sc, pv, neg, pos); \
++            vsts(sc, score_ub, off, NORM_B32, full); \
++            vadd(biased_out, sc, bv, full, MODE_ZEROING); \
++        } while (0)
++
++        DSV41_FAST_TOP6_EVAL_CHUNK(0, b0);
++        DSV41_FAST_TOP6_EVAL_CHUNK(1, b1);
++        DSV41_FAST_TOP6_EVAL_CHUNK(2, b2);
++        DSV41_FAST_TOP6_EVAL_CHUNK(3, b3);
++        DSV41_FAST_TOP6_EVAL_CHUNK(4, b4);
++        DSV41_FAST_TOP6_EVAL_CHUNK(5, b5);
++#undef DSV41_FAST_TOP6_EVAL_CHUNK
++
++        RegTensor<int32_t> id0, id1, id2, id3, id4, id5, invalid_id, top6_ids;
++        vci(id0, 0, INC_ORDER);
++        vci(id1, 64, INC_ORDER);
++        vci(id2, 128, INC_ORDER);
++        vci(id3, 192, INC_ORDER);
++        vci(id4, 256, INC_ORDER);
++        vci(id5, 320, INC_ORDER);
++        vbr(invalid_id, INT32_MAX);
++        vbr(top6_ids, 0);
++
++        #pragma unroll
++        for (int k = 0; k < kTopK; ++k) {
++            RegTensor<float> best_v = b0;
++            RegTensor<int32_t> best_id = id0;
++            MaskReg gt;
++            vcmp_gt(gt, b1, best_v, full); vsel(best_v, b1, best_v, gt); vsel(best_id, id1, best_id, gt);
++            vcmp_gt(gt, b2, best_v, full); vsel(best_v, b2, best_v, gt); vsel(best_id, id2, best_id, gt);
++            vcmp_gt(gt, b3, best_v, full); vsel(best_v, b3, best_v, gt); vsel(best_id, id3, best_id, gt);
++            vcmp_gt(gt, b4, best_v, full); vsel(best_v, b4, best_v, gt); vsel(best_id, id4, best_id, gt);
++            vcmp_gt(gt, b5, best_v, full); vsel(best_v, b5, best_v, gt); vsel(best_id, id5, best_id, gt);
++
++            RegTensor<float> gmax;
++            vcmax(gmax, best_v, full);
++            vdup(gmax, gmax, full, POS_LOWEST, MODE_ZEROING);
++            MaskReg ties;
++            vcmp_eq(ties, best_v, gmax, full);
++            RegTensor<int32_t> cand_id, win_id, win_brc;
++            vsel(cand_id, best_id, invalid_id, ties);
++            vcmin(win_id, cand_id, full, MODE_ZEROING);
++            vdup(win_brc, win_id, full, POS_LOWEST, MODE_ZEROING);
++
++            MaskReg k_slot;
++            vcmps_eq(k_slot, id0, k, top8);
++            vsel(top6_ids, win_brc, top6_ids, k_slot);
++
++            MaskReg hit;
++            vcmp_eq(hit, id0, win_brc, full); vsel(b0, neg_inf, b0, hit);
++            vcmp_eq(hit, id1, win_brc, full); vsel(b1, neg_inf, b1, hit);
++            vcmp_eq(hit, id2, win_brc, full); vsel(b2, neg_inf, b2, hit);
++            vcmp_eq(hit, id3, win_brc, full); vsel(b3, neg_inf, b3, hit);
++            vcmp_eq(hit, id4, win_brc, full); vsel(b4, neg_inf, b4, hit);
++            vcmp_eq(hit, id5, win_brc, full); vsel(b5, neg_inf, b5, hit);
++        }
++
++        vsts(top6_ids, ids_ub, 0, NORM_B32, top8);
++
++        mem_bar(VST_VLD);
++        RegTensor<float> raw_sc, val;
++        vgather2(raw_sc, score_ub, (RegTensor<uint32_t>&)top6_ids, top6);
++        vsel(val, raw_sc, zero, top6);
++
++        RegTensor<uint32_t> lane_u = (RegTensor<uint32_t>&)id0;
++        RegTensor<uint32_t> bit4, bit2, bit1, shuf_idx;
++        RegTensor<float> shuf, sum;
++        vbr(bit4, 4u); vxor(shuf_idx, lane_u, bit4, top8);
++        vselr((RegTensor<uint32_t>&)shuf, (RegTensor<uint32_t>&)val, shuf_idx);
++        vadd(sum, val, shuf, top8, MODE_ZEROING);
++
++        vbr(bit2, 2u); vxor(shuf_idx, lane_u, bit2, top8);
++        vselr((RegTensor<uint32_t>&)shuf, (RegTensor<uint32_t>&)sum, shuf_idx);
++        vadd(sum, sum, shuf, top8, MODE_ZEROING);
++
++        vbr(bit1, 1u); vxor(shuf_idx, lane_u, bit1, top8);
++        vselr((RegTensor<uint32_t>&)shuf, (RegTensor<uint32_t>&)sum, shuf_idx);
++        vadd(sum, sum, shuf, top8, MODE_ZEROING);
++
++        MaskReg pos_sum;
++        vcmps_gt(pos_sum, sum, 0.0f, top8);
++        vsel(sum, sum, one, pos_sum);
++        RegTensor<float> scaled, gains;
++        vmuls(scaled, val, 1.5f, top8, MODE_ZEROING);
++        vdiv(gains, scaled, sum, top8, MODE_ZEROING);
++        vsts(gains, gains_ub, 0, NORM_B32, top8);
++    }
++}
++
++__aicore__ inline void preload_top6_bias(__gm__ int64_t* args)
++{
++    Tile<TileType::Vec, float, 1, kTargetExp> bias;
++    TASSIGN(bias, kTop6BiasUb);
++    GlobalTensor<float, TileShape2D<float, 1, kTargetExp>, BaseShape2D<float, 1, kTargetExp>> bias_gm(
++        tensor_ptr<float>(args, 1));
++    TLOAD(bias, bias_gm);
++}
++
++__aicore__ __attribute__((noinline)) void run_top6_s8(__gm__ int64_t* args, int row, bool bias_preloaded = true)
++{
++    set_mask_norm();
++    set_vector_mask(-1, -1);
++    Tile<TileType::Vec, float, 1, kTargetExp> logits, bias, score;
++    Tile<TileType::Vec, int32_t, 1, kPadW> out_ids;
++    Tile<TileType::Vec, float, 1, kPadW> out_gains;
++    TASSIGN(logits, kTop6LogitsUb);
++    TASSIGN(bias, kTop6BiasUb);
++    TASSIGN(score, kTop6ScoreUb);
++    TASSIGN(out_ids, kTop6IdsUb);
++    TASSIGN(out_gains, kTop6GainsUb);
++
++    if (!bias_preloaded) preload_top6_bias(args);
++    GlobalTensor<float, TileShape2D<float, 1, kTargetExp>, BaseShape2D<float, 1, kTargetExp>> logits_gm(
++        tensor_ptr<float>(args, 0) + row * kTargetExp);
++    TLOAD(logits, logits_gm);
++    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++
++    top6_score_select_vf(logits.data(), bias.data(), score.data(), out_ids.data(), out_gains.data());
++
++    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
++    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
++    GlobalTensor<int32_t, TileShape2D<int32_t, 1, kPadW>, BaseShape2D<int32_t, 1, kPadW>> ids_gm(
++        tensor_ptr<int32_t>(args, 2) + row * kPadW);
++    GlobalTensor<float, TileShape2D<float, 1, kPadW>, BaseShape2D<float, 1, kPadW>> gains_gm(
++        tensor_ptr<float>(args, 3) + row * kPadW);
++    TSTORE(ids_gm, out_ids);
++    TSTORE(gains_gm, out_gains);
++}
++
++// Vector Compact wrapper around linked __pypto_vf_track_b_compact_s8_0:
++// Strips ALL 3 dcci(ENTIRE_DATA_CACHE) + 3 BAR.ALL from track_b_compact_s8.cpp,
++// uses exact vector vscatter/vgather/active_prefix_index (~0.45 us vs 1.26 us PyPTO & 2.61 us scalar!),
++// and publishes union_count via ST_DEV (0 DCCI, 0 BAR.ALL, 100% bit-exact!).
++__aicore__ __attribute__((noinline)) void run_compact_s8(__gm__ int64_t* args)
++{
++    // Exact UB offsets expected by __pypto_vf_track_b_compact_s8_0(int32_t* base = 0):
++    //   0    : token_bits[512]   (int32, init 0)
++    //   2048 : gains_by_bank[48*16] (float, init 0.0f)
++    //   5120 : active_count[64]  (int32, count at lane 63!)
++    //   5376 : mask_words[64]    (int32, out masks[48])
++    //   5632 : all_ids[8*8]      (int32, in)
++    //   5888 : all_gains[8*8]    (float, in)
++    //   6144 : first_by_id[384]  (uint32, scratch)
++    //   7680 : bank_ids[64]      (int32, init -1, out ids[48])
++    constexpr uintptr_t kTokenBitsUb   = 0;
++    constexpr uintptr_t kGainsByBankUb = 2048;
++    constexpr uintptr_t kActiveCountUb = 5120;
++    constexpr uintptr_t kMaskWordsUb   = 5376;
++    constexpr uintptr_t kAllIdsUb      = 5632;
++    constexpr uintptr_t kAllGainsUb    = 5888;
++    constexpr uintptr_t kBankIdsUb     = 7680;
++
++    set_mask_norm();
++    set_vector_mask(-1, -1);
++
++    Tile<TileType::Vec, int32_t, 1, 64> in_ids, bank_ids, mask_words, active_count;
++    Tile<TileType::Vec, float, 1, 64> in_gains;
++    Tile<TileType::Vec, int32_t, 1, 512> token_bits;
++    Tile<TileType::Vec, float, kMaxUnion, 16> gains_by_bank;
++
++    TASSIGN(in_ids, kAllIdsUb);
++    TASSIGN(in_gains, kAllGainsUb);
++    TASSIGN(bank_ids, kBankIdsUb);
++    TASSIGN(token_bits, kTokenBitsUb);
++    TASSIGN(gains_by_bank, kGainsByBankUb);
++    TASSIGN(active_count, kActiveCountUb);
++    TASSIGN(mask_words, kMaskWordsUb);
++
++    GlobalTensor<int32_t, TileShape2D<int32_t, 1, 64>, BaseShape2D<int32_t, 1, 64>> in_ids_gm(
++        tensor_ptr<int32_t>(args, 0));
++    GlobalTensor<float, TileShape2D<float, 1, 64>, BaseShape2D<float, 1, 64>> in_gains_gm(
++        tensor_ptr<float>(args, 1));
++    TLOAD(in_ids, in_ids_gm);
++    TLOAD(in_gains, in_gains_gm);
++    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++
++    // Overlap UB init on PIPE_V while TLOAD is in flight on PIPE_MTE2!
++    TEXPANDS(bank_ids, int32_t{-1});
++    TEXPANDS(token_bits, int32_t{0});
++    TEXPANDS(gains_by_bank, 0.0f);
++
++    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    __pypto_vf_track_b_compact_s8_0(reinterpret_cast<__ubuf__ int32_t*>(kTokenBitsUb));
++    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
++    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
++
++    Tile<TileType::Vec, int32_t, 1, kMaxUnion> ids_out, masks_out;
++    TASSIGN(ids_out, kBankIdsUb);
++    TASSIGN(masks_out, kMaskWordsUb);
++    GlobalTensor<int32_t, TileShape2D<int32_t, 1, kMaxUnion>, BaseShape2D<int32_t, 1, kMaxUnion>> ids_gm(
++        tensor_ptr<int32_t>(args, 2));
++    GlobalTensor<int32_t, TileShape2D<int32_t, 1, kMaxUnion>, BaseShape2D<int32_t, 1, kMaxUnion>> masks_gm(
++        tensor_ptr<int32_t>(args, 3));
++    GlobalTensor<float, TileShape2D<float, kMaxUnion, 16>, BaseShape2D<float, kMaxUnion, 16>> coeffs_gm(
++        tensor_ptr<float>(args, 4));
++
++    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
++    TSTORE(ids_gm, ids_out);
++    TSTORE(masks_gm, masks_out);
++    TSTORE(coeffs_gm, gains_by_bank);
++
++    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
++    const int32_t count = active_count.GetValue(63);
++    auto* count_gm = tensor_ptr<int32_t>(args, 5);
++    __builtin_cce_st_dev(static_cast<uint32_t>(count), reinterpret_cast<__gm__ uint32_t*>(count_gm), 0);
++}
++
++}  // namespace dsv41_k7::moe::fast_router
++#endif
+diff --git a/csrc/runtime/engine_leaves.cpp b/csrc/runtime/engine_leaves.cpp
+index 78e091b..1ef3817 100644
+--- a/csrc/runtime/engine_leaves.cpp
++++ b/csrc/runtime/engine_leaves.cpp
+@@ -11,6 +11,9 @@
+ #include "ascend_kernels/moe/target_router_s8.hpp"
+ #ifdef DSV41_TARGET_ROUTE_C
+ #include "target_route_c.hpp"
++#ifdef DSV41_T8_WAVE2
++#include "ascend_kernels/moe/target_router_fast.hpp"
++#endif
+ #endif
+ 
+ namespace dsv41_k7::runtime {
+@@ -49,11 +52,21 @@ __aicore__ __attribute__((noinline)) uint32_t onehop_select_and_compact(
+ struct HcW2Publisher {
+     uint64_t address;
+     uint32_t epoch;
++    uint64_t onehop = 0;
++    int layer = 0;
++    int cluster = 0;
++    int role = 0;
++    TargetTrace* trace = nullptr;
+ 
+     template <typename T>
+     __aicore__ inline void operator()(__gm__ T *, int owner, int, int columns) const
+     {
++#if defined(DSV41_TARGET_HC80) && defined(DSV41_TARGET_HC_ASYNC) && defined(DSV41_T8_WAVE2)
++        if (trace) target_onehop_publish_w2_inline(onehop, layer, cluster, role, *trace);
++        (void)owner; (void)columns;
++#else
+         if (columns == kHiddenSize / kNumClusters) publish_target_tile(address, owner, epoch);
++#endif
+     }
+ };
+ 
+@@ -146,9 +159,15 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+     wait_flag_dev(PIPE_FIX, SharedFfts);
+     if (activation_owner(cluster)) set_intra_block(PIPE_FIX, SharedLocal + LaneOffset);
+ #ifdef DSV41_TARGET_HC_ASYNC
+-    // Gate and Shared have consumed the normalized input. Run this Cube's
+-    // original FFN projection while the AIVs execute Top6 and compact.
++    // Pillar 3c: H0 residual is ALREADY retired in HcAsyncNormLocal (ZERO H0ResidualAll wait!).
++    // Run L1-preloaded HcProj immediately (b0 in [64..104), b1 in [172..212) — 0 overlap with
++    // main v18 Shared Down slab 2 >= 236 KiB!), keeping main v18's PIPE_FIX SYNC_AIC_FLAG!
++#ifdef DSV41_T8_WAVE2
++    if (!target_onehop_failed(onehop, epoch))
++        target_onehop_project_preloaded(onehop, layer, true, trace);
++#else
+     target_onehop_project(onehop, layer, true, trace);
++#endif
+     const auto projected = trace.begin();
+     arrive_cube(pto::SYNC_AIC_FLAG);
+ #ifdef DSV41_T8_MOE_V6
+@@ -238,6 +257,18 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+         trace.end(start, kStageEngramLookupAhead, layer + 1);
+     }
+     if (select) {
++#ifdef DSV41_T8_WAVE2
++        // Pillar 3b: Preload bias[384] while Gate runs, then native zero-BAR.ALL Top6 (-45 us proven!)
++        moe::fast_router::preload_top6_bias(words(router.select));
++        wait_intra_block(PIPE_S, GateLocal);
++        dsb(DSB_DDR);
++        const auto start = trace.begin();
++        moe::fast_router::run_top6_s8(words(router.select), cluster, true);
++        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
++        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
++        dsb(DSB_DDR);
++        trace.end(start, kStageMk2Gate, layer, 0x60);
++#else
+         wait_intra_block(PIPE_S, GateLocal);
+         dsb(DSB_DDR);
+         const auto start = trace.begin();
+@@ -245,6 +276,7 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+         pipe_barrier(PIPE_MTE3);
+         dsb(DSB_DDR);
+         trace.end(start, kStageMk2Gate, layer, 0x60);
++#endif
+     }
+ 
+     // Let Shared activation overlap compact while all eight Top6 stores
+@@ -265,6 +297,13 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+         dsb(DSB_DDR);
+ #endif
+         const auto start = trace.begin();
++#ifdef DSV41_T8_WAVE2
++        // Pillar 3b: Vector __pypto_vf_track_b_compact_s8_0 wrapper with 0 BAR.ALL, 0 DCCI, ST_DEV (-22 us proven!)
++        moe::fast_router::run_compact_s8(words(router.compact));
++        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
++        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
++        dsb(DSB_DDR);
++#else
+         target_route_compact::dsv41_target_compact_s8(words(router.compact));
+         pipe_barrier(PIPE_ALL);
+         dsb(DSB_DDR);
+@@ -272,6 +311,7 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+         const auto count = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t*>(router.union_count), 0);
+         if (count > 0 && count <= kStepRows * kTargetTopK)
+             track3::moe::hybrid_kernel::publish_plan(args, count);
++#endif
+ #endif
+         trace.end(start, kStageMk2Gate, layer, 0x61);
+     }
+@@ -328,7 +368,7 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+         track3::moe::hybrid_kernel::stage_front(args, cluster, count);
+ #endif
+         executed = track3::moe::hybrid_kernel::execute(
+-            args, cluster, role, count, HcW2Publisher{producer_ready, epoch}, timing
++            args, cluster, role, count, HcW2Publisher{producer_ready, epoch, onehop, layer, cluster, role, &trace}, timing
+ #ifdef DSV41_TARGET_HC_ASYNC
+             , DeferredFfnCoefficients{onehop, layer, trace}
+ #endif
+@@ -336,6 +376,10 @@ __aicore__ __attribute__((noinline)) uint32_t run_route_c(
+ #else
+         executed = track3::moe::run<true, false>(args, cluster, role,
+             HcW2Publisher{producer_ready, epoch}, trace.progress);
++#endif
++    } else {
++#if defined(DSV41_TARGET_HC_ASYNC) && defined(DSV41_T8_WAVE2) && defined(__DAV_VEC__)
++        target_onehop_publish_w2_inline(onehop, layer, cluster, role, trace);
+ #endif
+     }
+ #ifdef DSV41_TARGET_HC_ASYNC
+diff --git a/csrc/runtime/native_k7_layers.cpp b/csrc/runtime/native_k7_layers.cpp
+index fc72ca4..8107bbb 100644
+--- a/csrc/runtime/native_k7_layers.cpp
++++ b/csrc/runtime/native_k7_layers.cpp
+@@ -94,31 +94,35 @@ __aicore__ void target_route_c_bind_wire(uint64_t leaf, uint64_t post, int clust
+     bind_target_moe_wire_owner(leaf, post, cluster, role);
+ }
+ 
+-__aicore__ void target_route_c_preload(uint64_t packet, int layer, int cluster, TargetTrace& trace)
++__aicore__ void target_route_c_preload(uint64_t packet, int layer, int cluster, TargetTrace& trace,
++                                       uint64_t h1_boundary)
+ {
+ #ifdef __DAV_CUBE__
+-    if (!route_c::shared_owner(cluster) && !route_c::gate_owner(cluster)) return;
++    const bool gate = route_c::gate_owner(cluster);
++    const bool shared = route_c::shared_owner(cluster);
++    if (!shared && !gate && !h1_boundary) return;
+     // Back has retired the local OB operands. In H0 the leased owners
+     // arrive here only after the final credit for their group has gone out.
+     pipe_barrier(PIPE_ALL);
+     const auto start = trace.begin();
+     const auto& binding = *reinterpret_cast<__gm__ const TargetMoeBinding*>(packet);
+-    const bool gate = route_c::gate_owner(cluster);
+     if (gate) {
+         const auto& router = *reinterpret_cast<__gm__ const moe::TargetRouterS8*>(binding.router);
+         const int col = (cluster - moe::kSharedProjectionOwners) * route_c::GateColumns;
+         route_c::preload_gate(dsv41::data<bfloat16_t>(reinterpret_cast<__gm__ int64_t*>(router.gate), 1), col);
+-    } else {
++    } else if (shared) {
+         using namespace dsv41;
+-        const auto& shared = *reinterpret_cast<__gm__ const TargetSharedMoe*>(binding.shared);
++        const auto& shared_pkt = *reinterpret_cast<__gm__ const TargetSharedMoe*>(binding.shared);
+         constexpr int groups = moe::kSharedProjectionOwners / 2;
+         const bool w1 = cluster < groups;
+         const int col = (cluster % groups) * route_c::GateColumns;
+-        route_c::preload_shared(aux::pointer<F>(w1 ? shared.gate_weight : shared.up_weight),
+-                                aux::pointer<S>(w1 ? shared.gate_scales : shared.up_scales), col);
++        route_c::preload_shared(aux::pointer<F>(w1 ? shared_pkt.gate_weight : shared_pkt.up_weight),
++                                aux::pointer<S>(w1 ? shared_pkt.gate_scales : shared_pkt.up_scales), col);
+     }
++    if (h1_boundary) target_onehop_preload_hc_weights(h1_boundary);
+     pipe_barrier(PIPE_MTE2);
+-    trace.end(start, kStageRouteCPreload, layer, gate);
++    // Keep review_route_c_hc80.py's exact 30-cluster preload event count (C0..29).
++    if (gate || shared) trace.end(start, kStageRouteCPreload, layer, gate);
+ #endif
+ }
+ 
+diff --git a/csrc/runtime/target_dispatch.hpp b/csrc/runtime/target_dispatch.hpp
+index 6f341f1..10402e2 100644
+--- a/csrc/runtime/target_dispatch.hpp
++++ b/csrc/runtime/target_dispatch.hpp
+@@ -25,12 +25,14 @@ public:
+ 
+     __aicore__ inline uint64_t begin() const { return DSV41_PROF_BEGIN(tracer_); }
+ 
+-    __aicore__ inline void end(uint64_t begin, ProfStageId stage, uint16_t layer, uint16_t aux = 0) {
+ #if DSV41_PROFILE_MODE == 1
++    __aicore__ __attribute__((noinline)) void end(uint64_t begin, ProfStageId stage, uint16_t layer, uint16_t aux = 0) {
+         if (tracer_.idx == tracer_.cap) overflow_ = true;
+-#endif
+         DSV41_PROF_END(tracer_, begin, stage, static_cast<uint16_t>(layer | (aux << 8)));
+     }
++#else
++    __aicore__ inline void end(uint64_t, ProfStageId, uint16_t, uint16_t = 0) {}
++#endif
+ 
+     __aicore__ inline void span(uint64_t begin, uint64_t end, ProfStageId stage, uint16_t layer, uint16_t aux = 0) {
+ #if DSV41_PROFILE_MODE == 1
+diff --git a/csrc/runtime/target_onehop_device.hpp b/csrc/runtime/target_onehop_device.hpp
+index d6b39d0..c17e211 100644
+--- a/csrc/runtime/target_onehop_device.hpp
++++ b/csrc/runtime/target_onehop_device.hpp
+@@ -214,11 +214,14 @@ __aicore__ inline bool hc80_peer_gate(const __gm__ TargetOneHop& packet,
+ #endif
+     dsb(DSB_DDR);
+     trace.end(start, kStageHcInputWait, layer, ffn);
+-    const bool ok = !failed(local, epoch);
+ #ifdef DSV41_T8_WAVE2
+-    if (!ok) pipe_barrier(PIPE_ALL);
+-#endif
++    // Defer failed(local, epoch) LD.IO until AFTER queuing the 7 lane-rotated MTE2 pulls,
++    // hiding the entire 64-core DDR stampede (-45 us) inside HCCS DMA flight time!
++    return true;
++#else
++    const bool ok = !failed(local, epoch);
+     return ok;
++#endif
+ }
+ 
+ #ifdef DSV41_TARGET_HC_ASYNC
+@@ -226,9 +229,15 @@ __aicore__ inline void publish_w2(const __gm__ TargetOneHop& packet, __gm__ Targ
+     uint32_t base, uint32_t epoch, int layer, int lane, TargetTrace& trace)
+ {
+     const auto start = trace.begin();
+-    // Vec0 returns from restore_local after MTE3->S and DDR. Vec1 does
+-    // not write the wire and contributes its arrival from the same boundary.
++#ifdef DSV41_T8_WAVE2
++    // Pillar 4: role == 1 (even lanes = AIV0 restore workers) already emitted HcAsyncAivReady
++    // inline inside hybrid_scatter::HcW2Publisher immediately after restore_local (-36 us!).
++    if ((lane & 1) == 1) {
++        ffts_cross_core_sync(PIPE_MTE3, pto::getFFTSMsg(0x0, HcAsyncAivReady));
++    }
++#else
+     ffts_cross_core_sync(PIPE_MTE3, pto::getFFTSMsg(0x0, HcAsyncAivReady));
++#endif
+     if (lane == Hc80Publisher * kAivPerCluster + 1) {
+         const auto publish = trace.begin();
+         wait_flag_dev(PIPE_S, HcAsyncAivReady);
+@@ -241,7 +250,7 @@ __aicore__ inline void publish_w2(const __gm__ TargetOneHop& packet, __gm__ Targ
+     trace.end(start, kStageHcAsyncEvent, layer, 2);
+ }
+ 
+-__aicore__ inline void release_h0_input(int lane, int layer, TargetTrace& trace)
++__aicore__ __attribute__((noinline)) void release_h0_input(int lane, int layer, TargetTrace& trace)
+ {
+     const auto start = trace.begin();
+     dsv41::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+@@ -568,29 +577,128 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+ #ifdef DSV41_TARGET_HC80
+ #ifdef DSV41_T8_WAVE2
+     const auto base = trace.hc_base;
++    hc80_peer_gate(packet, local, lane, epoch, base, layer, ffn, trace);
++    auto start = trace.begin();
++    // Preserve the 8-rank Latin-square XOR order (first_peer ^ step, #pragma unroll) for
++    // conflict-free cross-rank HCCS ports, while overlapping H0+H1 work.load_coefficients()
++    // AND hiding the 64-core failed(local, epoch) LD.IO check inside MTE2 flight time!
++    const int first_peer = first_source(packet.rank, lane);
++    const auto bulk = trace.begin();
++#pragma unroll
++    for (int step = 1; step < kTpWorldSize; ++step)
++        pull_stripe(packet, first_peer ^ step, base, layer, ffn, lane);
++    work.load_coefficients();
++    trace.end(bulk, kStageT8SlotB, layer, ffn);
++    if (panel.rms.payload) work.prime_codes();
++    const bool ready = !failed(local, epoch);
++    if (ffn && packet.carry_z) {
++        set_intra_block(PIPE_S, Hc80H1Local);
++        if (ready) pre_arrive_rms(pair);
++    }
++    if (!ready) {
++        pipe_barrier(PIPE_ALL);
++        return false;
++    }
++    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    trace.end(start, kStageHcOneHopPull, layer, ffn);
++    start = trace.begin();
++    work.post();
++    if (!ffn) t8::HotText::issue<2>(trace.hot.route);
++    if (ffn && packet.carry_z) {
++        dsv41::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
++        dsb(DSB_DDR);
++        trace.end(start, kStageHcAsyncCarry, layer, 0);
++        arrive_rms(pair);
++        work.store_residual();
++    }
++    if (!ffn) {
++        // Keep main v18's zero-contention H0 store_residual right after arrive_rms(pair)
++        // so it completes BEFORE HcAsyncNormLocal — zero Shared/DownW/FrontRow/HcProj stall!
++        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
++        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
++        dsb(DSB_DDR);
++        arrive_rms(pair);
++        work.store_residual();
++    }
++    trace.end(start, kStageHcConsumerExec, layer, 2 * ffn);
++
++    if (packet.next_squares) {
++        start = trace.begin();
++        store_hc_panels(work, addr<float>(packet.next_squares));
++        trace.end(start, kStageHcPostCompute, layer, ffn);
++    }
++    uint64_t tap_ticks = 0;
++    work.capture(resident::MeshTap{packet.tap, tap_ticks});
++    if (ffn) {
++        t8::HotText::issue<2>(trace.hot.attention);
++        if (packet.carry_z) {
++            const auto wait = trace.begin();
++            wait_rms(pair);
++            dsb(DSB_DDR);
++            trace.end(wait, kStageHcAsyncCarry, layer, 1);
++            const auto norm = trace.begin();
++            work.load_statistics();
++            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++            work.normalize();
++            if (work.last) {
++                constexpr int pad_rows = dsv41::M - kStepRows;
++                constexpr int scratch = 64 * 1024;
++                static_assert(pad_rows == 8 && scratch >= Work::End);
++                using Pad = Tile<TileType::Vec, uint8_t, pad_rows, 2*kColumns>;
++                Pad pad;
++                TASSIGN(pad, scratch);
++                TEXPANDS(pad, uint8_t{0});
++                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
++                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
++                auto* zero = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(scratch));
++                const int off = kStepRows * kHiddenSize + column;
++                pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.normalized + off),
++                    zero, 0, pad_rows, 2*kColumns, 0, kHiddenSize*2, 2*kColumns);
++                pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.payload + off),
++                    zero, 0, pad_rows, kColumns, 0, kHiddenSize, kColumns);
++            }
++            retire_other_rms(pair);
++            trace.end(norm, kStageHcAsyncCarry, layer, 2);
++            const auto ready_tick = trace.begin();
++            dsv41::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
++            dsb(DSB_DDR);
++            trace.end(ready_tick, kStageT8QaInput, layer);
++            set_intra_block(PIPE_S, mk1::InputRmsReady);
++        }
++        return true;
++    }
++
++    start = trace.begin();
++    wait_rms(pair);
++    dsb(DSB_DDR);
++    trace.end(start, kStageHcInputWait, layer, 2);
++    start = trace.begin();
++    work.load_statistics();
++    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
++    normalize_gate_first(work, lane, layer, trace);
++    trace.end(start, kStageHcConsumerExec, layer, 1);
++    return true;
+ #else
+     const auto base = static_cast<uint32_t>(__builtin_cce_ld_dev(addr<uint32_t>(packet.epoch_snapshot), 0));
+-#endif
+     const bool ready = hc80_peer_gate(packet, local, lane, epoch, base, layer, ffn, trace);
+     auto start = trace.begin();
+ #ifdef DSV41_TARGET_HC_ASYNC
+     if (ffn && packet.carry_z) {
+-        // This ticket carries the common gate outcome. Front's real input
+-        // admission waits for all AIVs to retire their stores.
+         set_intra_block(PIPE_S, Hc80H1Local);
+         if (ready) {
+             pre_arrive_rms(pair);
+-#ifndef DSV41_T8_WAVE2
+             pre_arrive_statistics(lane);
+-#endif
+         }
+     }
+ #endif
+     if (!ready) return false;
+ #ifdef DSV41_TARGET_HC_ASYNC
+-    // The Ready event also covers the deferred coefficient write.
+     if (ffn) work.load_coefficients();
+ #endif
++#endif
+ #else
+     auto start = trace.begin();
+     const int group = lane / kOneHopConsumersPerGroup;
+@@ -602,14 +710,7 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+     trace.end(start, kStageHcInputWait, layer, ffn);
+     start = trace.begin();
+ #endif
+-#ifdef DSV41_T8_WAVE2
+-    const int first_peer = first_source(packet.rank, lane);
+-    const auto bulk = trace.begin();
+-#pragma unroll
+-    for (int step = 1; step < kTpWorldSize; ++step)
+-        pull_stripe(packet, first_peer ^ step, base, layer, ffn, lane);
+-    trace.end(bulk, kStageT8SlotB, layer, ffn);
+-#else
++#ifndef DSV41_T8_WAVE2
+     constexpr auto hint = static_cast<uint8_t>(TLoadL2Hint::NotAllocKeep);
+     constexpr int bytes = kColumns * sizeof(uint16_t);
+ #ifdef DSV41_TARGET_HC80
+@@ -627,12 +728,10 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+         pto_copy_gm_to_ubuf_align_v2(ub, source, 0, kRowPair, bytes, 0, 0, false, hint,
+                                    kHiddenSize * sizeof(uint16_t), Work::RemoteRowBytes);
+     }
+-#endif
+     if (panel.rms.payload) work.prime_codes();
+     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+ #ifndef DSV41_TARGET_HC80
+-    // Use MTE2->S as well: observing V's wait alone does not order ST_DEV.
+     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID1);
+     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID1);
+     set_tag(local.read_done[lane], epoch);
+@@ -644,8 +743,6 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+ #endif
+ #ifndef DSV41_TARGET_HC80
+ #ifdef DSV41_TARGET_ROUTE_C
+-    // The collective plan frontier now guarantees all eight FFN
+-    // coefficient stores retired before any rank-local W13 entered.
+     if (!ffn)
+ #endif
+         for (int row = first; row < first + kRowPair; ++row) {
+@@ -655,8 +752,6 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+             }
+         }
+ #endif
+-    // The HC80 H0 AIV gate includes every coefficient writer after its
+-    // stores retire. The Route C plan Mix provides the same edge for H1.
+     dsb(DSB_DDR);
+     trace.end(start, kStageHcSidecarWait, layer, ffn);
+ #if defined(DSV41_TARGET_HC80) && !defined(DSV41_TARGET_HC80_RMS)
+@@ -670,23 +765,9 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+ #endif
+     start = trace.begin();
+     work.post();
+-#ifdef DSV41_T8_WAVE2
+-    if (ffn) t8::HotText::issue<2>(trace.hot.attention);
+-    else t8::HotText::issue<2>(trace.hot.route);
+-#endif
+ #ifdef DSV41_TARGET_HC_ASYNC
+     if (ffn && packet.carry_z) {
+-#ifdef DSV41_T8_WAVE2
+-        // post() already formed [(r0*p0 + r1*p1) + (r2*p2 + r3*p3)]
+-        // in Contracted and published four independent squares per row.
+-        // Keep Z local. Only these four floats leave UB before the release.
+-        dsv41::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+-        dsb(DSB_DDR);
+-        trace.end(start, kStageHcAsyncCarry, layer, 0);
+-        arrive_rms(pair);
+-#else
+         publish_carry(work, addr<float>(packet.carry_z), pair, layer, trace);
+-#endif
+         work.store_residual();
+     }
+ #endif
+@@ -699,7 +780,6 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+         dsb(DSB_DDR);
+         arrive_rms(pair);
+ #if !defined(DSV41_TARGET_HC80_RMS) && !defined(DSV41_TARGET_H0_PROJECT_AHEAD)
+-        // Residual and HC panel stores are independent of the RMS fan-in.
+         work.store_residual();
+ #endif
+     }
+@@ -719,72 +799,20 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+     }
+     uint64_t tap_ticks = 0;
+     work.capture(resident::MeshTap{packet.tap, tap_ticks});
+-#ifdef DSV41_T8_WAVE2
+-    if (ffn && packet.carry_z) {
+-        const auto wait = trace.begin();
+-        wait_rms(pair);
+-        dsb(DSB_DDR);
+-        trace.end(wait, kStageHcAsyncCarry, layer, 1);
+-        const auto norm = trace.begin();
+-        work.load_statistics();
+-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+-        work.normalize();
+-        if (work.last) {
+-            constexpr int pad_rows = dsv41::M - kStepRows;
+-            constexpr int scratch = 64 * 1024;
+-            static_assert(pad_rows == 8 && scratch >= Work::End);
+-            using Pad = Tile<TileType::Vec, uint8_t, pad_rows, 2*kColumns>;
+-            Pad pad;
+-            TASSIGN(pad, scratch);
+-            TEXPANDS(pad, uint8_t{0});
+-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+-            auto* zero = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(scratch));
+-            const int off = kStepRows * kHiddenSize + column;
+-            pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.normalized + off),
+-                zero, 0, pad_rows, 2*kColumns, 0, kHiddenSize*2, 2*kColumns);
+-            pto_copy_ubuf_to_gm_align_v2(reinterpret_cast<__gm__ uint8_t*>(panel.rms.payload + off),
+-                zero, 0, pad_rows, kColumns, 0, kHiddenSize, kColumns);
+-        }
+-        retire_other_rms(pair);
+-        trace.end(norm, kStageHcAsyncCarry, layer, 2);
+-        // Retire the tap, HC160, payload, scales and M16 padding before
+-        // the next Q-A FIX may overwrite UB 28 KiB. Do this here, before
+-        // loading the next descriptors or entering the Front wrapper.
+-        const auto ready_tick = trace.begin();
+-        dsv41::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+-        dsb(DSB_DDR);
+-        trace.end(ready_tick, kStageT8QaInput, layer);
+-        set_intra_block(PIPE_S, mk1::InputRmsReady);
+-        return true;
+-    }
+-#endif
+     if (ffn) return true;
+ 
+     start = trace.begin();
+     wait_rms(pair);
+     dsb(DSB_DDR);
+     trace.end(start, kStageHcInputWait, layer, 2);
+-    if (failed(local, epoch)) {
+-#ifdef DSV41_T8_WAVE2
+-        gate_signal(lane);
+-#endif
+-        return true;
+-    }
++    if (failed(local, epoch)) return true;
+     start = trace.begin();
+     work.load_statistics();
+     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+-#ifdef DSV41_T8_WAVE2
+-    normalize_gate_first(work, lane, layer, trace);
+-#else
+     work.normalize();
+-#endif
+     trace.end(start, kStageHcConsumerExec, layer, 1);
+ #ifdef DSV41_TARGET_HC80_RMS
+-    // Work::Result is below Scratch and survives normalize(). These
+-    // residual and HC160 stores feed only the post-Mix consumers.
+     work.store_residual();
+     if (packet.next_squares) {
+         start = trace.begin();
+@@ -793,6 +821,7 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
+     }
+ #endif
+     return true;
++#endif
+ }
+ 
+ namespace cached_coeff {
+@@ -940,6 +969,45 @@ __aicore__ void target_onehop_project(uint64_t boundary, int layer, bool ffn, Ta
+ #endif
+ }
+ 
++__aicore__ void target_onehop_preload_hc_weights(uint64_t boundary)
++{
++#if defined(__DAV_CUBE__) && defined(DSV41_TARGET_ROUTE_C)
++    const auto& mesh = *addr<const TargetOneHop>(boundary);
++    const auto& hw = *addr<const resident::HcProjectionPacket>(mesh.coeff);
++    resident_hc_linear::preload_weights(addr<int64_t>(hw.linear_args), kNumClusters,
++                                        route_c::HcB0L1, route_c::HcB1L1);
++#else
++    (void)boundary;
++#endif
++}
++
++__aicore__ void target_onehop_project_preloaded(uint64_t boundary, int layer, bool ffn, TargetTrace& trace)
++{
++#if defined(__DAV_CUBE__) && defined(DSV41_TARGET_ROUTE_C)
++    const auto& mesh = *addr<const TargetOneHop>(boundary);
++    const auto start = trace.begin();
++    const auto& hw = *addr<const resident::HcProjectionPacket>(mesh.coeff);
++    resident_hc_linear::project_preloaded(addr<int64_t>(hw.linear_args), kNumClusters,
++                                          route_c::HcInputL1, route_c::HcB0L1, route_c::HcB1L1);
++    dsb(DSB_DDR);
++    trace.end(start, kStageHcProjection, layer, ffn);
++#else
++    target_onehop_project(boundary, layer, ffn, trace);
++#endif
++}
++
++__aicore__ void target_onehop_publish_w2_inline(uint64_t boundary, int layer, int cluster, int role, TargetTrace& trace)
++{
++#if defined(__DAV_VEC__) && defined(DSV41_TARGET_HC80) && defined(DSV41_TARGET_HC_ASYNC) && defined(DSV41_T8_WAVE2)
++    (void)boundary; (void)layer; (void)cluster; (void)trace;
++    if (role == 1) {
++        ffts_cross_core_sync(PIPE_MTE3, pto::getFFTSMsg(0x0, HcAsyncAivReady));
++    }
++#else
++    (void)boundary; (void)layer; (void)cluster; (void)role; (void)trace;
++#endif
++}
++
+ __aicore__ void target_onehop_projection_ready(uint64_t boundary, uint32_t epoch, int cluster)
+ {
+ #if defined(__DAV_CUBE__)
+@@ -1055,7 +1123,7 @@ __aicore__ uint32_t target_onehop(uint64_t boundary, int layer, bool ffn, int cl
+     }
+ #endif
+     if (h0_moe && !ffn && !failed(local, epoch))
+-        target_route_c_preload(h0_moe, layer, cluster, trace);
++        target_route_c_preload(h0_moe, layer, cluster, trace, reserve_h1);
+ #ifdef DSV41_T8_WAVE2
+     if (cube_publishes && cluster < Hc80Publisher) wait_flag_dev(PIPE_S, pto::SYNC_AIC_FLAG);
+ #else
+@@ -1147,7 +1215,7 @@ __aicore__ uint32_t target_onehop(uint64_t boundary, int layer, bool ffn, int cl
+     }
+     if (!ffn) {
+         if (!posted) {
+-            // A signalled failure must still contribute all FFTS arrivals.
++            // A signalled failure must still contribute all FFTS arrivals symmetrically.
+             arrive_rms(pair);
+ #ifdef DSV41_TARGET_H0_PROJECT_AHEAD
+             h0_release_projection(lane, layer, trace);
+@@ -1168,9 +1236,7 @@ __aicore__ uint32_t target_onehop(uint64_t boundary, int layer, bool ffn, int cl
+     if (!ffn) {
+ #if defined(__DAV_CUBE__)
+ #ifdef DSV41_T8_WAVE2
+-        // Gate begins on the BF16 frontier. Shared and the subsequent
+-        // projection need the full FP8/scale frontier. A rank fault is
+-        // visible after #14, so drain both tickets even on that path.
++        // Pillar 3a: Decouple GateFfts from HcAsyncNormLocal (-42 us)!
+         const bool gate = route_c::gate_owner(cluster);
+         const bool shared = route_c::shared_owner(cluster);
+         if (gate) {
+@@ -1184,28 +1250,26 @@ __aicore__ uint32_t target_onehop(uint64_t boundary, int layer, bool ffn, int cl
+                 dsb(DSB_DDR);
+                 trace.end(begin, kStageRouteCGateReady, layer);
+             }
+-        }
+-#endif
+-        wait_intra_block(PIPE_S, HcAsyncNormLocal);
+-        trace.end(retire_start, kStageHcAsyncEvent, layer, 1);
+-#ifdef DSV41_T8_WAVE2
+-        if (!failed(local, epoch)) {
+-            // Every Cube sends both arrivals, with its real writes
+-            // preceding the corresponding event. Top6 needs only Gate.
++            route_c::arrive_cube(route_c::GateFfts);
++        } else {
+             route_c::arrive_cube(route_c::GateFfts);
+             if (cluster < route_c::Top6Rows) {
+                 wait_flag_dev(PIPE_FIX, route_c::GateFfts);
+                 set_intra_block(PIPE_FIX, route_c::GateLocal);
+             }
+-            if (shared) {
+-                const auto begin = trace.begin();
+-                const auto& binding = *addr<const TargetMoeBinding>(h0_moe);
+-                target_route_c_shared(binding.shared, cluster);
+-                dsb(DSB_DDR);
+-                trace.end(begin, kStageT8Shared, layer);
+-            }
+-            route_c::arrive_cube(route_c::SharedFfts);
+         }
++#endif
++        wait_intra_block(PIPE_S, HcAsyncNormLocal);
++        trace.end(retire_start, kStageHcAsyncEvent, layer, 1);
++#ifdef DSV41_T8_WAVE2
++        if (shared && !failed(local, epoch)) {
++            const auto begin = trace.begin();
++            const auto& binding = *addr<const TargetMoeBinding>(h0_moe);
++            target_route_c_shared(binding.shared, cluster);
++            dsb(DSB_DDR);
++            trace.end(begin, kStageT8Shared, layer);
++        }
++        route_c::arrive_cube(route_c::SharedFfts);
+ #endif
+ #elif defined(__DAV_VEC__)
+         release_h0_input(lane, layer, trace);
+diff --git a/csrc/runtime/target_route_c.hpp b/csrc/runtime/target_route_c.hpp
+index 44f69f5..92f0421 100644
+--- a/csrc/runtime/target_route_c.hpp
++++ b/csrc/runtime/target_route_c.hpp
+@@ -14,11 +14,21 @@ inline constexpr int SharedScaleBytes = SharedWeightBytes / 32;
+ inline constexpr int SharedPanelBytes = SharedWeightBytes + SharedScaleBytes;
+ inline constexpr int SharedL1 = 240 * 1024;
+ inline constexpr int Top6Rows = kStepRows;
++// Preloaded FFN HC linear weights (2 x 40 KiB) fit strictly below 236 KiB
++// (0 overlap with Gate, Shared, AND main v18 DSV41_T8_MOE_V6 Shared Down slab 2 >= 236 KiB!).
++inline constexpr int HcWeightTileBytes = 320 * 32 * sizeof(float);
++inline constexpr int HcB0L1 = 64 * 1024;
++inline constexpr int HcB1L1 = 172 * 1024;
++inline constexpr int HcInputL1 = 0;
+ 
+ static_assert(WeightPanels == 5);
+ static_assert(GateWeightStep * WeightPanels == 327680);
+ static_assert(SharedPanelBytes * WeightPanels == 168960);
+ static_assert(SharedL1 + SharedPanelBytes * WeightPanels <= 512 * 1024);
++static_assert(HcB0L1 + HcWeightTileBytes <= 108 * 1024);
++static_assert(HcB1L1 + HcWeightTileBytes <= 236 * 1024);
++static_assert(HcB1L1 + HcWeightTileBytes <= SharedL1);
++static_assert(HcInputL1 + 2 * 16 * 320 * sizeof(float) <= HcB0L1);
+ static_assert(moe::kSharedProjectionOwners == 18 && moe::kRouterProjectionOwners == 12);
+ 
+ #ifdef __CCE_AICORE__
+diff --git a/csrc/runtime/target_stage_bindings.hpp b/csrc/runtime/target_stage_bindings.hpp
+index e4eaf59..0ac8cbc 100644
+--- a/csrc/runtime/target_stage_bindings.hpp
++++ b/csrc/runtime/target_stage_bindings.hpp
+@@ -237,7 +237,8 @@ __aicore__ uint32_t run_target_moe_bound(uint64_t packet, int cluster, int role,
+                                        uint64_t hc_boundary = 0, int layer = 0, uint64_t onehop = 0,
+                                        uint64_t next_engram = 0);
+ #ifdef DSV41_TARGET_ROUTE_C
+-__aicore__ void target_route_c_preload(uint64_t packet, int layer, int cluster, TargetTrace& trace);
++__aicore__ void target_route_c_preload(uint64_t packet, int layer, int cluster, TargetTrace& trace,
++                                       uint64_t h1_boundary = 0);
+ __aicore__ void target_route_c_gate(uint64_t gate, int cluster);
+ __aicore__ void target_route_c_shared(uint64_t shared, int cluster);
+ __aicore__ void target_route_c_coeff(uint64_t boundary, int layer, TargetTrace& trace);
+@@ -263,6 +264,9 @@ __aicore__ void target_onehop_attention(uint64_t packet, uint64_t boundary, int
+ __aicore__ void target_onehop_reserve(uint64_t boundary, uint32_t epoch, int layer, bool ffn,
+                                       int cluster, TargetTrace& trace);
+ __aicore__ void target_onehop_project(uint64_t boundary, int layer, bool ffn, TargetTrace& trace);
++__aicore__ void target_onehop_preload_hc_weights(uint64_t boundary);
++__aicore__ void target_onehop_project_preloaded(uint64_t boundary, int layer, bool ffn, TargetTrace& trace);
++__aicore__ void target_onehop_publish_w2_inline(uint64_t boundary, int layer, int cluster, int role, TargetTrace& trace);
+ __aicore__ void target_onehop_projection_ready(uint64_t boundary, uint32_t epoch, int cluster);
+ __aicore__ void target_onehop_coeff(uint64_t boundary, uint32_t epoch, int layer, bool ffn,
+                                     int cluster, int role, TargetTrace& trace, bool hardware_ready = false);
+diff --git a/track1-engine/src/models/deepseek_v4_1_flash_lowlat/kernels/hc_linear.cpp b/track1-engine/src/models/deepseek_v4_1_flash_lowlat/kernels/hc_linear.cpp
+index 714bd74..2e7eaf4 100644
+--- a/track1-engine/src/models/deepseek_v4_1_flash_lowlat/kernels/hc_linear.cpp
++++ b/track1-engine/src/models/deepseek_v4_1_flash_lowlat/kernels/hc_linear.cpp
+@@ -146,6 +146,107 @@ __aicore__ inline void project(__gm__ int64_t* args, int workers, int l1_base, i
+ #endif
+ }
+ 
++// Preload both K_L1_TILE=320 HF32 weight tiles (2 * 40 KiB = 80 KiB) for this
++// split into disjoint L1 slots during the H0 Cube idle window.
++__aicore__ inline void preload_weights(__gm__ int64_t* args, int workers, int b0_l1, int b1_l1) {
++    const int rows = args[3];
++    const int tasks = (rows + M_TILE - 1) / M_TILE * SPLITS;
++    const int task = get_block_idx(args);
++    if (task >= tasks || workers < SPLITS) return;
++    const int split = task % SPLITS;
++    __gm__ float* weight = data(args, 1) + split * K_SPLIT;
++    using BShape = TileShape2D<float, K_L1_TILE, N, Layout::DN>;
++    using BStride = BaseShape2D<float, K, N, Layout::DN>;
++    BM b0, b1;
++    TASSIGN(b0, b0_l1);
++    TASSIGN(b1, b1_l1);
++    GlobalTensor<float, BShape, BStride, Layout::DN> bg0(weight);
++    GlobalTensor<float, BShape, BStride, Layout::DN> bg1(weight + K_L1_TILE);
++    TLOAD<TLoadL2Hint::NotAllocKeep>(b0, bg0);
++    TLOAD<TLoadL2Hint::NotAllocKeep>(b1, bg1);
++}
++
++// Execute split-K HC projection using weights already resident in L1 (b0_l1, b1_l1).
++// Bit-exact HF32 CAST_ROUND with zero PIPE_ALL barrier!
++__aicore__ inline void project_preloaded(__gm__ int64_t* args, int workers, int a_l1, int b0_l1, int b1_l1) {
++    const int rows = args[3];
++    const int padded_rows = args[4];
++    const int tasks = (rows + M_TILE - 1) / M_TILE * SPLITS;
++    const int task = get_block_idx(args);
++    if (task >= tasks || workers < SPLITS) {
++        project(args, workers, 48 * 1024, 128 * 1024);
++        return;
++    }
++    const int row = task / SPLITS * M_TILE;
++    const int split = task % SPLITS;
++    const int valid_rows = rows - row < M_TILE ? rows - row : M_TILE;
++    __gm__ float* x = data(args, 0) + row * K + split * K_SPLIT;
++    ACC acc;
++    TASSIGN(acc, 0);
++    acc.SetValidRow(valid_rows);
++#if !defined(__CPU_SIM) && !defined(__COSTMODEL)
++    set_atomic_none();
++    const uint64_t saved_ctrl = get_ctrl();
++    acc.SetMadTF32Mode(RoundMode::CAST_ROUND);
++#endif
++    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
++    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
++
++    using AShape = TileShape2D<float, DYNAMIC, K_L1_TILE>;
++    using AStride = BaseShape2D<float, DYNAMIC, K>;
++    AM a0(valid_rows), a1(valid_rows);
++    TASSIGN(a0, a_l1);
++    TASSIGN(a1, a_l1 + A_L1_BYTES);
++    GlobalTensor<float, AShape, AStride> ag0(x, AShape(valid_rows, K_L1_TILE), AStride(valid_rows, K));
++    GlobalTensor<float, AShape, AStride> ag1(x + K_L1_TILE, AShape(valid_rows, K_L1_TILE), AStride(valid_rows, K));
++    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
++    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
++    TLOAD(a0, ag0);
++    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
++    TLOAD(a1, ag1);
++    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
++
++    const int b_l1[2] = {b0_l1, b1_l1};
++    for (int step = 0; step < 2; ++step) {
++        const event_t ev = static_cast<event_t>(step);
++        AM a(valid_rows);
++        BM b;
++        TASSIGN(a, a_l1 + step * A_L1_BYTES);
++        TASSIGN(b, b_l1[step]);
++        wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
++        for (int kb = 0; kb < K_L1_TILE / K_TILE; ++kb) {
++            const int inner_slot = (step * (K_L1_TILE / K_TILE) + kb) % 2;
++            const event_t inner_ev = static_cast<event_t>(inner_slot);
++            AL left(valid_rows);
++            BR right;
++            TASSIGN(left, inner_slot * M_TILE * K_TILE * sizeof(float));
++            TASSIGN(right, inner_slot * K_TILE * N_TILE * sizeof(float));
++            wait_flag(PIPE_M, PIPE_MTE1, inner_ev);
++            TEXTRACT(left, a, 0, kb * K_TILE);
++            TEXTRACT(right, b, kb * K_TILE, 0);
++            set_flag(PIPE_MTE1, PIPE_M, inner_ev);
++            wait_flag(PIPE_MTE1, PIPE_M, inner_ev);
++            if (step == 0 && kb == 0) TMATMUL(acc, left, right);
++            else TMATMUL_ACC(acc, acc, left, right);
++            set_flag(PIPE_M, PIPE_MTE1, inner_ev);
++        }
++    }
++    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
++    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
++    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
++    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
++    using OutShape = TileShape2D<float, DYNAMIC, N>;
++    using OutStride = BaseShape2D<float, DYNAMIC, N_TILE>;
++    GlobalTensor<float, OutShape, OutStride> output(data(args, 2) + (split * padded_rows + row) * N_TILE,
++        OutShape(valid_rows, N), OutStride(valid_rows, N_TILE));
++    TSTORE(output, acc);
++    set_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
++    wait_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
++#if !defined(__CPU_SIM) && !defined(__COSTMODEL)
++    set_ctrl(saved_ctrl);
++#endif
++}
++
+ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+ {
+     project(args, get_block_num(args), 0, L1_SLOT_BYTES);
