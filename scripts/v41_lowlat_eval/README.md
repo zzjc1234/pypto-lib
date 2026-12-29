@@ -10,6 +10,7 @@ channels and share one token stream.
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 16,384 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
 | 131,072 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
+| 262,144 (optional `--contexts`) | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
 
 Both cases run 40 target layers and three DSpark layers with separate
 per-layer weight banks, real gate routing and full Engram. The first warmup

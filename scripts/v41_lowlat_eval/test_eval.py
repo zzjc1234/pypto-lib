@@ -707,6 +707,10 @@ class DriverTest(unittest.TestCase):
             args.contexts = (4096,)
             with self.assertRaises(ValueError):
                 eval._snapshots(args, root, identity)
+            args.contexts = (262144,)
+            with patch.object(dataset_kv, "verified_snapshot",
+                              side_effect=lambda d, c, n: (root / f"snap_{n}", {"prompt_tokens": n})):
+                self.assertEqual(eval._snapshots(args, root, identity), [root / "snap_262144"])
             args.contexts = (16384,)
             self.assertEqual(eval._snapshots(args, root, identity), paths[:1])
             args.snapshot_dir = [paths[1]]

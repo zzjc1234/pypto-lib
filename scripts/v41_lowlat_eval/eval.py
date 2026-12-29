@@ -32,7 +32,7 @@ from scripts.v41_dspark_eval import versions
 from . import program
 from .metrics import summarize
 from .report import write_report
-from .scenario import CONTEXTS, PLAN, RESULT, TP, check_scenario, scenario_fields
+from .scenario import CONTEXTS, PLAN, RESULT, SUPPORTED_CONTEXTS, TP, check_scenario, scenario_fields
 
 
 def _integers(value):
@@ -64,7 +64,7 @@ def parser():
     common.add_argument("--rounds", type=int, help="Measured steps, default 100")
     prep = commands.add_parser("prepare", parents=[common], help="Convert inputs and prebuild on CPU")
     prep.add_argument("--tp", type=int, choices=(TP,), default=TP)
-    prep.add_argument("--contexts", type=_integers, help="16K and/or 128K in tokens (default 16384,131072)")
+    prep.add_argument("--contexts", type=_integers, help="16K, 128K and/or 256K in tokens (default 16384,131072)")
     prep.add_argument("--engram-storage", choices=("host", "device"), default="device", help="Full Engram placement")
     prep.add_argument("--weights-dir", type=Path, default=os.getenv("V41_LOWLAT_WEIGHTS"), help="Offline TP8 pack")
     prep.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
@@ -145,8 +145,8 @@ def _snapshots(args, work, identity):
     from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
 
     contexts = args.contexts or CONTEXTS
-    if not set(contexts) <= set(CONTEXTS):
-        raise ValueError("Use 16384 and/or 131072 for --contexts")
+    if not set(contexts) <= set(SUPPORTED_CONTEXTS):
+        raise ValueError("Use 16384, 131072 and/or 262144 for --contexts")
     directory = _dataset_directory(args.dataset_dir)
     selected = [verified_snapshot(directory, identity, length)[0] for length in contexts]
     if args.snapshot_dir and (len(args.snapshot_dir) != len(selected) or set(args.snapshot_dir) != set(selected)):
@@ -247,7 +247,7 @@ def _load_cases(args, work, plan, model):
             raise ValueError("Prepared inputs have changed")
         data = torch.load(path, weights_only=True, map_location="cpu")
         meta = data["metadata"]
-        if meta.get("prompt_tokens") not in CONTEXTS or {**meta, "input_sha256": saved["input_sha256"]} != saved:
+        if meta.get("prompt_tokens") not in SUPPORTED_CONTEXTS or {**meta, "input_sha256": saved["input_sha256"]} != saved:
             raise ValueError("Input metadata disagrees with plan")
         if args.temperature is not None:
             if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -274,7 +274,7 @@ def _check_dataset_plan(plan, directory=None):
     seen = set()
     for case in plan["cases"]:
         length, rank, request = case.get("prompt_tokens"), case.get("rank"), case.get("request")
-        if (type(length) is not int or length not in CONTEXTS or type(rank) is not int or not 0 <= rank < TP
+        if (type(length) is not int or length not in SUPPORTED_CONTEXTS or type(rank) is not int or not 0 <= rank < TP
                 or type(request) is not int or request != 0 or (length, rank) in seen):
             raise ValueError("Expected distinct TP8 dataset cases with one request per rank")
         seen.add((length, rank))
